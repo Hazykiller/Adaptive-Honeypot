@@ -1,9 +1,13 @@
 import io
 import json
+from contextlib import redirect_stderr
+from queue import Queue
+import subprocess
+import sys
 import threading
 import unittest
 from http.client import HTTPConnection
-from honeypot import DecoyServer
+from honeypot import DecoyServer, main
 
 
 class DecoyTests(unittest.TestCase):
@@ -33,3 +37,40 @@ class DecoyTests(unittest.TestCase):
         self.assertEqual(len(events), 6)
         self.assertTrue(all(set(event) == {"method", "status", "time"} for event in events))
         self.assertNotIn("private", output.getvalue())
+
+
+    def test_cli_uses_selected_port_and_reports_conflicts(self):
+        with DecoyServer(0) as occupied:
+            result = subprocess.run(
+                [sys.executable, "honeypot.py", "--port", str(occupied.server_port)],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Use --port", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+        with subprocess.Popen(
+            [sys.executable, "honeypot.py", "--port", "0"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        ) as process:
+            try:
+                startup = Queue()
+                reader = threading.Thread(target=lambda: startup.put(process.stderr.readline()), daemon=True)
+                reader.start()
+                announcement = startup.get(timeout=5)
+                self.assertRegex(announcement, r"^Listening on http://127\.0\.0\.1:[1-9]\d*\n$")
+                port = int(announcement.rsplit(":", 1)[1])
+                conn = HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("GET", "/")
+                    self.assertEqual(conn.getresponse().status, 404)
+                finally:
+                    conn.close()
+            finally:
+                process.terminate()
+                process.communicate(timeout=5)
+
+    def test_cli_rejects_out_of_range_port(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            main(["--port", "65536"])
+        self.assertEqual(error.exception.code, 2)
